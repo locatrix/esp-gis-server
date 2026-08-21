@@ -79,9 +79,8 @@
     <EmbeddedResource Include="src\Routes\Index.html">
       <LogicalName>EspGisViewer.Routes.Index.html</LogicalName>
     </EmbeddedResource>
-    <Content Include="scripts\fetch-domain-floorplan.mjs">
+    <Content Include="Browser\**\*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <TargetPath>scripts\fetch-domain-floorplan.mjs</TargetPath>
     </Content>
     <None Include="static\viewer\**\*">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
@@ -130,6 +129,7 @@
     <!-- Microsoft.WebApplication.targets for builds outside Visual Studio (e.g. dotnet build / dotnet test), see VSToolsPath below -->
     <PackageReference Include="MSBuild.Microsoft.VisualStudio.Web.targets" Version="14.0.0.3" GeneratePathProperty="true" PrivateAssets="all" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="PuppeteerSharp" Version="20.2.4" />
     <PackageReference Include="sqlite-net-base" Version="1.9.172" />
     <PackageReference Include="SQLitePCLRaw.bundle_winsqlite3" Version="2.1.11" />
     <PackageReference Include="SQLitePCLRaw.core" Version="2.1.11" />
@@ -137,7 +137,6 @@
   </ItemGroup>
   <ItemGroup>
     <Folder Include="Client\" />
-    <Folder Include="static\viewer\" />
   </ItemGroup>
   <Target Name="GenerateBuildMetadata" BeforeTargets="CoreCompile">
     <Exec Command="git describe --tags --abbrev=0"
