@@ -38,6 +38,7 @@ namespace EspGisViewer.DiffTests.Tests
         private static readonly Regex JsonSqMtRegex = new Regex(@"""squareMeters"": ""(\d+)"",", RegexOptions.Compiled);
         private static readonly Regex FloatRegex = new Regex(@"(\d+\.\d\d)(\d+)", RegexOptions.Compiled);
         private static readonly Regex HostRegex = new Regex(@"http[:][/][/]localhost[:]\d+", RegexOptions.Compiled);
+        private static readonly Regex ServiceMetadataUrlRegex = new Regex(@"\r?\n\s*<ServiceMetadataURL [^>]*/>", RegexOptions.Compiled);
 
         public class Body
         {
@@ -207,6 +208,9 @@ namespace EspGisViewer.DiffTests.Tests
 
                     // add trailing zero to square meters
                     serverString = XmlSqMtRegex.Replace(serverString, "<squareMeters>$1.0</squareMeters>");
+
+                    // The legacy esp-gis-server doesn't advertise the WMTS RESTful ServiceMetadataURL.
+                    viewerString = ServiceMetadataUrlRegex.Replace(viewerString, "");
                 }
 
                 if (serverResponse.ContentType.StartsWith("application/json"))

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security;
 using System.Threading.Tasks;
 using System.Web;
 using EspGisViewer.Data;
@@ -54,6 +55,14 @@ namespace EspGisViewer.Routes.Wmts
             renderedLayers = new List<TileName>();
             renderedLayers.AddRange(strings);
             renderedLayers.AddRange(numbers);
+
+            // WMTS RESTful binding (OGC 07-057r7): advertise the RESTful URL of this capabilities document so
+            // RESTful clients - and the OGC ets-wmts10 compliance suite - can discover it. Layer-specific capabilities
+            // point back to themselves.
+            var serverUrl = ServerHost.GetServerUrl(context.Request, parameters.GetValue("accessToken"), true);
+            var serviceMetadataUrl = SecurityElement.Escape(parameters.TryGetValue("tiles", out var tilesParam)
+                ? $"{serverUrl}wmts/{tilesParam}/capabilities.xml"
+                : $"{serverUrl}wmts/capabilities.xml");
 
             var layers = "";
             foreach (var layer in renderedLayers)
@@ -343,6 +352,7 @@ namespace EspGisViewer.Routes.Wmts
       </TileMatrix>
     </TileMatrixSet>
   </Contents>
+  <ServiceMetadataURL xlink:href=""" + serviceMetadataUrl + @"""/>
 </Capabilities>";
 
             context.Response.StatusCode = 200;
