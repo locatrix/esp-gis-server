@@ -28,12 +28,10 @@ namespace EspGisViewer.Routes.Wfs
         {
             await _dataSource.Refresh(true);
 
-            var featureData = await _dataSource.TilesAndFeatures.QueryAsync<FeatureData>(@"
-                SELECT DISTINCT featureset AS name
-                FROM all_features
-            ");
+            // WFS feature types are the GeoPackage feature tables registered in gpkg_contents.
+            var catalog = await GeoPackageCatalog.Get(_dataSource.TilesAndFeatures);
 
-            var features = featureData.Select(fd => fd.Feature)
+            var features = catalog.Features.Select(feature => feature.TableName)
                 .Where(f => !string.IsNullOrWhiteSpace(f))
                 .Distinct()
                 .OrderBy(f => f)

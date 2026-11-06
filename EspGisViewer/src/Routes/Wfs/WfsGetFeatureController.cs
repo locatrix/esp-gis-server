@@ -136,7 +136,6 @@ namespace EspGisViewer.Routes.Wfs
     {
         private const int MinRealestateZoom = 20;
         private const int MaxFeatureCount = 1000;
-        private const string AllFeaturesTableName = "all_features";
         private const string FeatureOutputFormatsTableName = "feature_output_formats";
         private static readonly KeyValuePair<PropertyInfo, string>[] FeatureProperties = typeof(FeatureRow).GetProperties()
             .Select(property => new KeyValuePair<PropertyInfo, string>(property, GetColumnName(property)))
@@ -425,21 +424,13 @@ namespace EspGisViewer.Routes.Wfs
 
         private QuerySource GetQuerySource()
         {
-            if (string.Equals(_allowedType, RealestateFloorplanController.RealestatePinsFeatureset, StringComparison.OrdinalIgnoreCase))
-            {
-                return new QuerySource
-                {
-                    TableName = AllFeaturesTableName,
-                    FeaturesetFilter = RealestateFloorplanController.RealestatePinsFeatureset,
-                    UseIndexedMercatorBbox = true,
-                };
-            }
-
+            // Each WFS feature type is a GeoPackage feature table. Real estate pins are only served by bbox, using the
+            // table's (x, y) Web Mercator index.
             return new QuerySource
             {
                 TableName = _allowedType,
                 FeaturesetFilter = null,
-                UseIndexedMercatorBbox = false,
+                UseIndexedMercatorBbox = string.Equals(_allowedType, RealestateFloorplanController.RealestatePinsFeatureset, StringComparison.OrdinalIgnoreCase),
             };
         }
 

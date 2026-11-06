@@ -21,6 +21,8 @@ namespace EspGisViewer.Routes.Wfs
 
         private static readonly string[] ExcludedWfsColumns = {
             "id",
+            // the GeoPackage geometry column; the geometry property is always injected below
+            "geom",
             "featureset",
             "domainLink",
             "reaLink",

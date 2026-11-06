@@ -33,11 +33,17 @@ namespace EspGisViewer.Routes.Wmts
         {
             await _dataSource.Refresh(true);
 
-            var rows = await _dataSource.TilesAndFeatures.Use(db => db.QueryAsync<TileName>("" +
-                                                                                 "SELECT DISTINCT t.tileset AS identifier, t.tileset AS table_name, m.display_name AS display_name " +
-                                                                                 "FROM all_tiles t LEFT JOIN tileset_metadata m ON m.tileset = t.tileset"));
-
-            var renderedLayers = rows.ToList();
+            // Every GeoPackage tile pyramid table is a WMTS layer. Layers are addressed by their gpkg_contents
+            // identifier (the tileset name), which is also used in the tile resource URLs.
+            var catalog = await GeoPackageCatalog.Get(_dataSource.TilesAndFeatures);
+            var renderedLayers = catalog.Tiles
+                .Select(tile => new TileName
+                {
+                    Name = tile.Identifier,
+                    SafeName = tile.Identifier,
+                    DisplayName = tile.DisplayName ?? tile.Identifier
+                })
+                .ToList();
 
             if (parameters.TryGetValue("layer", out string param))
             {
@@ -69,8 +75,8 @@ namespace EspGisViewer.Routes.Wmts
             {
                 layers += $@"
     <Layer>
-      <ows:Title>Locatrix ESP - {layer.DisplayName}</ows:Title>
-      <ows:Identifier>{layer.Name}</ows:Identifier>
+      <ows:Title>Locatrix ESP - {SecurityElement.Escape(layer.DisplayName)}</ows:Title>
+      <ows:Identifier>{SecurityElement.Escape(layer.Name)}</ows:Identifier>
       <ows:WGS84BoundingBox>
         <ows:LowerCorner>113.503234326 -43.280603544</ows:LowerCorner>
         <ows:UpperCorner>153.650786054 -12.274432464</ows:UpperCorner>

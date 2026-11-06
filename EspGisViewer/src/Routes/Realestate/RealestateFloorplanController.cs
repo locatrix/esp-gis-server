@@ -79,10 +79,10 @@ namespace EspGisViewer.Routes.Realestate
 
             var records = await _dataSource.TilesAndFeatures.QueryAsync<FloorplanLookup>(/* sql */ @"
                 SELECT domainLink
-                FROM all_features
-                WHERE featureset = ? AND id = ?
+                FROM realestate_pins
+                WHERE id = ?
                 LIMIT 1
-            ", RealestatePinsFeatureset, featureId);
+            ", featureId);
 
             var domainLink = records.Count > 0 ? records[0].DomainLink : null;
             if (string.IsNullOrWhiteSpace(domainLink))
@@ -175,7 +175,7 @@ namespace EspGisViewer.Routes.Realestate
                 }
             }
 
-            var columns = await _dataSource.TilesAndFeatures.QueryAsync<AllFeaturesColumn>("PRAGMA table_info(all_features);");
+            var columns = await _dataSource.TilesAndFeatures.QueryAsync<AllFeaturesColumn>($"PRAGMA table_info({GeoPackageCatalog.QuoteIdentifier(RealestatePinsFeatureset)});");
             var hasColumn = false;
             foreach (var column in columns)
             {

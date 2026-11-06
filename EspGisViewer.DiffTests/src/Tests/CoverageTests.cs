@@ -27,9 +27,7 @@ namespace EspGisViewer.DiffTests.Tests
             SQLitePCL.Batteries_V2.Init();
             _databasePath = Path.GetTempFileName();
             _database = new SQLiteAsyncConnection(_databasePath);
-            await _database.ExecuteAsync("CREATE TABLE all_tiles (tileset TEXT, zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER)");
-            await _database.ExecuteAsync("CREATE INDEX idx_all_tiles_coordinate ON all_tiles (zoom_level, tile_column, tile_row, tileset)");
-            await _database.ExecuteAsync("CREATE TABLE tileset_metadata (tileset TEXT, display_name TEXT, kind TEXT)");
+            await GeoPackageFixture.CreateCoreTables(_database);
             await AddTile("category", "Buildings", "category", 4, 3, 5);
             await AddTile("2", "Second floor", "level", 4, 5, 7);
             await AddTile("10", "Tenth floor", "level", 4, 4, 6);
@@ -51,8 +49,7 @@ namespace EspGisViewer.DiffTests.Tests
 
         private async Task AddTile(string value, string label, string kind, int zoom, int col, int row)
         {
-            await _database.ExecuteAsync("INSERT INTO all_tiles VALUES (?, ?, ?, ?)", value, zoom, col, row);
-            await _database.ExecuteAsync("INSERT INTO tileset_metadata VALUES (?, ?, ?)", value, label, kind);
+            await GeoPackageFixture.AddTile(_database, value, label, kind, zoom, col, row);
         }
 
         private async Task<string> Request(string zoom, string minCol, string minRow, string maxCol, string maxRow, int expectedStatus = 200)

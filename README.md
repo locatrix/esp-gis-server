@@ -80,12 +80,18 @@ GeoPackages must be named using the following convention, where filenames may st
 
 | Package | Name |
 |---|---|
-| Tiles | `***-tiles-YYYYMMDD.gpkg` |
-| Features | `***-features-YYYYMMDD.gpkg` |
+| Tiles and features | `***-combined-YYYYMMDD.gpkg` |
 
 This naming convention is followed by Locatrix when pushing new GeoPackages to your storage location, so you typically won't need to worry about anything.
 
 ESP GIS Viewer checks for newer GeoPackages on requests to capabilities URLs, and up to every 5 minutes when accessing tile/feature URLs. The server will always use data from GeoPackages with the newest timestamp in their filename.
+
+### GeoPackage Format
+
+The server reads [OGC GeoPackage 1.4](https://www.geopackage.org/spec/) files and discovers their content through `gpkg_contents`:
+
+- Every tile pyramid table (`data_type` `tiles`) is served as a WMTS layer, addressed by its `gpkg_contents.identifier`. ESP packages store tileset `foo` in the table `tiles_foo` using the global EPSG:3857 tile matrix set with 256 pixel PNG tiles. Layer labels come from the [`tileset_metadata` extension](docs/geopackage-tileset-metadata.md).
+- Every feature table (`data_type` `features`, registered in `gpkg_geometry_columns`) is a WFS feature type. ESP feature tables carry a GeoPackageBinary `POINT` geometry column `geom` in EPSG:4326, plus `latitude`/`longitude` and Web Mercator `x`/`y` attribute columns that the server uses for bbox filtering.
 
 ### GeoPackage WFS Transformations
 

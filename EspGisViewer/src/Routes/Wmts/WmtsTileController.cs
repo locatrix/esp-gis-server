@@ -85,12 +85,30 @@ namespace EspGisViewer.Routes.Wmts
                 return;
             }
 
-            var rows = await _dataConnection.QueryAsync<TileData>($@"SELECT tile_data
-                  FROM all_tiles
-                  WHERE tileset = '{layer}'
-                  AND zoom_level = {tileZoom}
-                  AND tile_column = {tileCol}
-                  AND tile_row = {tileRow}");
+            if (!int.TryParse(tileZoom, out var zoom) || !int.TryParse(tileCol, out var col) || !int.TryParse(tileRow, out var row))
+            {
+                context.Response.StatusCode = 400;
+                context.Response.ContentType = "text/plain";
+
+                context.Response.Write("Invalid parameters");
+                return;
+            }
+
+            // The connection is replaced when a newer GeoPackage is picked up, so always use the current one.
+            var connection = _dataSource.TilesAndFeatures ?? _dataConnection;
+            var catalog = await GeoPackageCatalog.Get(connection);
+
+            // Each WMTS layer is a GeoPackage tile pyramid user data table, keyed by its gpkg_contents identifier.
+            // GeoPackage and WMTS share the top-left tile origin, so zoom/column/row map 1:1.
+            var rows = new List<TileData>();
+            if (catalog.TryGetTileTable(layer, out var tileTable))
+            {
+                rows = await connection.QueryAsync<TileData>($@"SELECT tile_data
+                  FROM {GeoPackageCatalog.QuoteIdentifier(tileTable.TableName)}
+                  WHERE zoom_level = ?
+                  AND tile_column = ?
+                  AND tile_row = ?", zoom, col, row);
+            }
 
             if (rows.Count > 0)
             {

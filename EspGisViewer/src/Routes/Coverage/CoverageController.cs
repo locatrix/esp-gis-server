@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Web;
@@ -73,18 +74,34 @@ namespace EspGisViewer.Routes.Coverage
 
             await _dataSource.Refresh(false);
 
-            List<LayerLevelRow> levels;
+            var levels = new List<LayerLevelRow>();
 
             try
             {
-                levels = await _dataSource.TilesAndFeatures.QueryAsync<LayerLevelRow>(@"
-                SELECT DISTINCT t.tileset as layer_level, m.display_name as display_name, m.kind as kind
-                FROM all_tiles t
-                LEFT JOIN tileset_metadata m ON m.tileset = t.tileset
-                                WHERE t.zoom_level = ?
-                                    AND t.tile_column BETWEEN ? AND ?
-                                    AND t.tile_row BETWEEN ? AND ?
-                                ", tileMatrix, minTileCol, maxTileCol, minTileRow, maxTileRow);
+                var connection = _dataSource.TilesAndFeatures;
+                var catalog = await GeoPackageCatalog.Get(connection);
+
+                // Each tileset is its own GeoPackage tile pyramid table, so probe every table for a tile inside the
+                // AABB. The probes use each table's UNIQUE (zoom_level, tile_column, tile_row) index. The bounds are
+                // validated integers, so they are inlined, and tables are batched to stay well under SQLite's
+                // compound SELECT limit.
+                var bounds = string.Format(CultureInfo.InvariantCulture,
+                    "zoom_level = {0} AND tile_column BETWEEN {1} AND {2} AND tile_row BETWEEN {3} AND {4}",
+                    tileMatrix, minTileCol, maxTileCol, minTileRow, maxTileRow);
+                foreach (var batch in Batch(catalog.Tiles, ProbeBatchSize))
+                {
+                    var sql = string.Join("\nUNION ALL\n", batch.Select(tile =>
+                        $"SELECT {GeoPackageCatalog.QuoteLiteral(tile.TableName)} AS table_name " +
+                        $"WHERE EXISTS (SELECT 1 FROM {GeoPackageCatalog.QuoteIdentifier(tile.TableName)} WHERE {bounds})"));
+                    var hits = await connection.QueryAsync<CoveredTable>(sql);
+                    foreach (var hit in hits)
+                    {
+                        if (catalog.TryGetTileTableByName(hit.TableName, out var tile))
+                        {
+                            levels.Add(new LayerLevelRow { LayerLevel = tile.Identifier, DisplayName = tile.DisplayName, Kind = tile.Kind });
+                        }
+                    }
+                }
             }
             catch (Exception e)
             {
@@ -123,6 +140,22 @@ namespace EspGisViewer.Routes.Coverage
             context.Response.ContentType = "application/json";
 
             context.Response.Write(json);
+        }
+
+        private const int ProbeBatchSize = 200;
+
+        private class CoveredTable
+        {
+            [SQLite.Column("table_name")]
+            public string TableName { get; set; }
+        }
+
+        private static IEnumerable<List<T>> Batch<T>(IReadOnlyList<T> items, int size)
+        {
+            for (var i = 0; i < items.Count; i += size)
+            {
+                yield return items.Skip(i).Take(size).ToList();
+            }
         }
 
         private static bool TryParseCoordinate(Dictionary<string, string> parameters, string name, out int value)

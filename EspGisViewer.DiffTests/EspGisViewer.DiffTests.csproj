@@ -52,6 +52,7 @@
         <Compile Include="src\Tests\Auto\AutoWfsTests.cs" />
         <Compile Include="src\Tests\CoverageTests.cs" />
         <Compile Include="src\Tests\DiffTests.cs" />
+        <Compile Include="src\Tests\GeoPackageIngestionTests.cs" />
         <Compile Include="src\Tests\TaskQueueTests.cs" />
         <Compile Include="src\Tests\StabilityTests.cs" />
         <Compile Include="src\Tests\WfsTests.cs" />
@@ -67,7 +68,9 @@
             </ProjectReference>
         </ItemGroup>
         <ItemGroup>
+      <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
       <PackageReference Include="NUnit" Version="3.5.0" />
+      <PackageReference Include="NUnit3TestAdapter" Version="4.6.0" />
       <PackageReference Include="sqlite-net-base" Version="1.9.172" />
     <PackageReference Include="SQLitePCLRaw.core" Version="2.1.11" />
     </ItemGroup>
