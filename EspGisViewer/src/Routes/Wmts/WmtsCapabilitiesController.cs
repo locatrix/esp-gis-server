@@ -23,19 +23,40 @@ namespace EspGisViewer.Routes.Wmts
     public class WmtsCapabilitiesController
     {
         private readonly DataSource _dataSource;
+        private readonly object _tilesetsLock = new object();
+        private DataConnection _tilesetsConnection;
+        private Task<List<TileName>> _tilesetsTask;
 
         public WmtsCapabilitiesController(DataSource dataSource)
         {
             _dataSource = dataSource;
         }
 
+        // The tileset list scans every row of all_tiles (seconds on a multi-GB file on an HDD) while
+        // holding the single database connection, so tile requests queue behind it. The GeoPackage is
+        // immutable, so compute it once per file and share the result between concurrent requests.
+        private Task<List<TileName>> GetTilesets(DataConnection connection)
+        {
+            lock (_tilesetsLock)
+            {
+                if (!ReferenceEquals(_tilesetsConnection, connection) || _tilesetsTask == null || _tilesetsTask.IsFaulted || _tilesetsTask.IsCanceled)
+                {
+                    _tilesetsConnection = connection;
+                    _tilesetsTask = connection.Use(db => db.QueryAsync<TileName>(
+                        "SELECT DISTINCT t.tileset AS identifier, t.tileset AS table_name, m.display_name AS display_name " +
+                        "FROM all_tiles t LEFT JOIN tileset_metadata m ON m.tileset = t.tileset"));
+                }
+                return _tilesetsTask;
+            }
+        }
+
         public async Task HandleCapabilities(HttpContext context, Dictionary<string, string> parameters)
         {
-            await _dataSource.Refresh(true);
+            // not forced: capabilities are requested often (ArcGIS re-requests them per layer and on
+            // refresh), and each forced refresh takes a turn on the single database connection
+            await _dataSource.Refresh(false);
 
-            var rows = await _dataSource.TilesAndFeatures.Use(db => db.QueryAsync<TileName>("" +
-                                                                                 "SELECT DISTINCT t.tileset AS identifier, t.tileset AS table_name, m.display_name AS display_name " +
-                                                                                 "FROM all_tiles t LEFT JOIN tileset_metadata m ON m.tileset = t.tileset"));
+            var rows = await GetTilesets(_dataSource.TilesAndFeatures);
 
             var renderedLayers = rows.ToList();
 
