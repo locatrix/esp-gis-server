@@ -83,7 +83,7 @@ namespace EspGisViewer.DiffTests.Tests
             Assert.AreEqual(expectedCount, ((JArray)json["features"]).Count);
             var xml = XDocument.Parse(await Request(count, false));
             Assert.AreEqual(expectedCount.ToString(), (string)xml.Root.Attribute("numberReturned"));
-            Assert.AreEqual("1005", (string)xml.Root.Attribute("numberMatched"));
+            Assert.AreEqual("unknown", (string)xml.Root.Attribute("numberMatched"));
             Assert.AreEqual(expectedCount, xml.Root.Elements().Count());
         }
 

@@ -40,7 +40,9 @@ namespace EspGisViewer.Data
                 throw new Exception($"the path pointed to by EspGeopackagesPath ({_packagePath}) does not exist");
             }
 
-            CheckForNewData().Wait();
+            // run off the ASP.NET request context: blocking on it here while CheckForNewData's
+            // continuations try to resume on that same context would deadlock the first request
+            Task.Run(CheckForNewData).GetAwaiter().GetResult();
         }
         
         private FileSystemDataConnection _tilesAndFeatures = new FileSystemDataConnection();
@@ -119,12 +121,42 @@ namespace EspGisViewer.Data
                     await state.Database.CloseAsync().ConfigureAwait(false);
                 }
 
-                state.Database = new SQLiteAsyncConnection(path);
+                state.Database = await OpenReadOnly(path).ConfigureAwait(false);
                 state.Path = path;
                 return new FileSystemDataConnection(_connectionQueue);
             });
         }
         
+        // The GeoPackage is generated with 64 KiB pages, so SQLite's default ~2 MB page cache
+        // holds only ~31 pages of a multi-GB file and B-tree interior pages are re-read from
+        // disk on nearly every query. A larger cache keeps hot index pages resident.
+        // Memory-mapped I/O (mmap_size) is deliberately left off: under sustained tile load it
+        // caused a throughput cliff once Windows began trimming the mapped working set, with
+        // every access to a mapped page soft-faulting in the kernel.
+        private const long CacheSizeKiB = 256 * 1024;
+
+        private static async Task<SQLiteAsyncConnection> OpenReadOnly(string path)
+        {
+            // The server never writes to the GeoPackage, and new data arrives as a new dated file
+            // rather than an in-place edit, so the file can be opened as immutable. Without that,
+            // every query takes and releases a file lock, checks for a hot journal and re-reads
+            // the header to detect changes - kernel calls that (with any AV/EDR filter driver on
+            // the volume) showed up as w3wp spending ~100% CPU in kernel time under tile load.
+            var flags = SQLiteOpenFlags.ReadOnly | SQLiteOpenFlags.FullMutex;
+            var target = path;
+            var uri = new Uri(Path.GetFullPath(path));
+            if (uri.IsFile && !uri.IsUnc)
+            {
+                target = uri.AbsoluteUri + "?mode=ro&immutable=1";
+                flags |= SQLiteOpenFlags.Uri;
+            }
+
+            var database = new SQLiteAsyncConnection(target, flags);
+            await database.ExecuteScalarAsync<long>($"PRAGMA cache_size = -{CacheSizeKiB}").ConfigureAwait(false);
+            await database.ExecuteScalarAsync<int>("PRAGMA temp_store = MEMORY").ConfigureAwait(false);
+            return database;
+        }
+
         public override Task<T> Use<T>(Util.Action<ISQLiteAsyncConnection, Task<T>> action)
         {
             return _connectionQueue.Request(state => action(state.Database));

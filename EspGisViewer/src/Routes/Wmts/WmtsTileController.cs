@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web;
 using EspGisViewer.Data;
@@ -48,6 +49,19 @@ namespace EspGisViewer.Routes.Wmts
         {
             _dataSource = dataSource;
             _dataConnection = dataConnection;
+        }
+
+        private static CancellationToken ClientDisconnectedToken(HttpContext context)
+        {
+            try
+            {
+                return context.Response.ClientDisconnectedToken;
+            }
+            catch (PlatformNotSupportedException)
+            {
+                // only available under the IIS integrated pipeline (not e.g. in unit tests)
+                return CancellationToken.None;
+            }
         }
 
         // /wmts/{tiles}/{tileZoom}/{tileCol}/{tileRow}.png
@@ -103,11 +117,23 @@ namespace EspGisViewer.Routes.Wmts
             var rows = new List<TileData>();
             if (catalog.TryGetTileTable(layer, out var tileTable))
             {
-                rows = await connection.QueryAsync<TileData>($@"SELECT tile_data
+                // Map clients cancel in-flight tile requests when the user pans or zooms. Requests wait for
+                // the single database connection, so once a client has gone away, skip its query when it
+                // reaches the front of the queue rather than letting abandoned work starve live requests.
+                var disconnected = ClientDisconnectedToken(context);
+                var sql = $@"SELECT tile_data
                   FROM {GeoPackageCatalog.QuoteIdentifier(tileTable.TableName)}
                   WHERE zoom_level = ?
                   AND tile_column = ?
-                  AND tile_row = ?", zoom, col, row);
+                  AND tile_row = ?";
+                rows = await connection.Use(db => disconnected.IsCancellationRequested
+                    ? Task.FromResult<List<TileData>>(null)
+                    : db.QueryAsync<TileData>(sql, zoom, col, row));
+
+                if (rows == null)
+                {
+                    return;
+                }
             }
 
             if (rows.Count > 0)

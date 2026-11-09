@@ -24,16 +24,13 @@ namespace EspGisViewer.Routes.Viewer
                 throw new ArgumentException("Path must contain /viewer");
             }
 
-            // obtain authtoken
-            string token = null;
-            var parts = filePath.TrimStart('/').Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length >= 2 && parts[1].Equals("viewer", StringComparison.OrdinalIgnoreCase))
-            {
-                token = parts[0];
-            }
+            // everything before /viewer: the IIS application path (e.g. /locatrix-test) and/or
+            // the access token. The built index.html references /viewer/assets/, so asset URLs
+            // must be prefixed with this for the browser to request them from this app.
+            int index = filePath.IndexOf("/viewer", StringComparison.Ordinal);
+            string prefix = filePath.Substring(0, index);
 
             // strip everything up until the first instance of /viewer
-            int index = filePath.IndexOf("/viewer", StringComparison.Ordinal);
             filePath = filePath.Substring(index);
 
             // make the paths relative to the current directory
@@ -48,7 +45,7 @@ namespace EspGisViewer.Routes.Viewer
             // convert to physical paths
             paths = paths.Select(p => System.IO.Path.Combine(context.Server.MapPath("~/"), p)).ToList();
 
-            if (paths.Any(path => TryPath(context, path, token)))
+            if (paths.Any(path => TryPath(context, path, prefix)))
             {
                 context.Response.StatusCode = 200;
                 return Task.CompletedTask;
@@ -61,8 +58,8 @@ namespace EspGisViewer.Routes.Viewer
             return Task.CompletedTask;
         }
 
-        // token may be null. When serving HTML, we inject token into asset URLs
-        private static bool TryPath(HttpContext context, string filePath, string token)
+        // prefix may be empty. When serving HTML, we inject it into asset URLs
+        private static bool TryPath(HttpContext context, string filePath, string prefix)
         {
             if (Directory.Exists(filePath))
             {
@@ -98,15 +95,13 @@ namespace EspGisViewer.Routes.Viewer
 
             context.Response.ContentType = mimeType;
 
-            if (extension == ".html" && !string.IsNullOrEmpty(token))
+            if (extension == ".html" && !string.IsNullOrEmpty(prefix))
             {
-                // token enforced
-                string content = File.ReadAllText(filePath).Replace("/viewer/assets/", "/" + token + "/viewer/assets/");
+                string content = File.ReadAllText(filePath).Replace("/viewer/assets/", prefix + "/viewer/assets/");
                 context.Response.Write(content);
             }
             else
             {
-                // no token enforced
                 context.Response.WriteFile(filePath);
             }
 

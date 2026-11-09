@@ -31,10 +31,13 @@ namespace EspGisViewer.Routes.Wmts
 
         public async Task HandleCapabilities(HttpContext context, Dictionary<string, string> parameters)
         {
-            await _dataSource.Refresh(true);
+            // not forced: capabilities are requested often (ArcGIS re-requests them per layer and on
+            // refresh), and each forced refresh takes a turn on the single database connection
+            await _dataSource.Refresh(false);
 
             // Every GeoPackage tile pyramid table is a WMTS layer. Layers are addressed by their gpkg_contents
-            // identifier (the tileset name), which is also used in the tile resource URLs.
+            // identifier (the tileset name), which is also used in the tile resource URLs. The catalog is
+            // loaded once per GeoPackage file, so capabilities requests don't hold the database connection.
             var catalog = await GeoPackageCatalog.Get(_dataSource.TilesAndFeatures);
             var renderedLayers = catalog.Tiles
                 .Select(tile => new TileName
