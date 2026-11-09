@@ -99,12 +99,6 @@ namespace EspGisViewer.Routes.Wfs
         public string FloorplanUrl { get; set; }
     }
 
-    public class FeatureCount
-    {
-        [SQLite.Column("totalCount")]
-        public int TotalCount { get; set; }
-    }
-
     public class Column
     {
         [SQLite.Column("name")]
@@ -253,8 +247,9 @@ namespace EspGisViewer.Routes.Wfs
                 queryArgs.AddRange(queryBbox.Cast<object>());
             }
 
-            var countQueryArgs = queryArgs.ToArray();
-            queryArgs.Add(count);
+            // fetch one extra row so we can tell whether more features matched than were returned
+            // without running a separate COUNT(*), which forces a full scan of unindexed tables
+            queryArgs.Add(count + 1);
 
             var idPredicate = featureId != null ? "AND id = ?" : string.Empty;
             var limitClause = "LIMIT ?";
@@ -272,24 +267,12 @@ namespace EspGisViewer.Routes.Wfs
             ";
 
             var features = await connection.QueryAsync<FeatureRow>(sql, queryArgs.ToArray());
-            var numberMatched = features.Count;
-
-            if (!string.Equals(outputFormat, "GEOJSON", StringComparison.OrdinalIgnoreCase))
+            // WFS 2.0 allows numberMatched="unknown" when the server does not compute the total
+            var numberMatched = features.Count.ToString(CultureInfo.InvariantCulture);
+            if (features.Count > count)
             {
-                var countSql = $@"
-                    SELECT COUNT(*) AS totalCount
-                    FROM {quotedTable}
-                    WHERE 1=1
-                    {featuresetPredicate}
-                    {idPredicate}
-                    {bboxPredicate}
-                ";
-
-                var totalCountResult = await connection.QueryAsync<FeatureCount>(countSql, countQueryArgs);
-                if (totalCountResult.Count > 0)
-                {
-                    numberMatched = totalCountResult[0].TotalCount;
-                }
+                features.RemoveRange(count, features.Count - count);
+                numberMatched = "unknown";
             }
 
             if (string.Equals(outputFormat, "GEOJSON", StringComparison.OrdinalIgnoreCase))
@@ -529,7 +512,7 @@ namespace EspGisViewer.Routes.Wfs
             };
         }
 
-        private void WriteXml(HttpContext context, Dictionary<string, string> parameters, string featureName, string srsName, HashSet<string> columnNames, Dictionary<string, FeatureOutputFormatRow> featureOutputFormats, List<FeatureRow> features, int numberMatched)
+        private void WriteXml(HttpContext context, Dictionary<string, string> parameters, string featureName, string srsName, HashSet<string> columnNames, Dictionary<string, FeatureOutputFormatRow> featureOutputFormats, List<FeatureRow> features, string numberMatched)
         {
             var serverRoot = ServerHost.GetServerUrl(context.Request, parameters.GetValue("accessToken"), true);
             var plansXml = new StringBuilder();

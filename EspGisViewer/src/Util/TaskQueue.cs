@@ -25,10 +25,10 @@ namespace EspGisViewer.Util
         /// <returns>A task that resolves once the function has been called.</returns>
         public async Task<TR> Request<TR>(Action<T, Task<TR>> func)
         {
-            await _semaphore.WaitAsync();
+            await _semaphore.WaitAsync().ConfigureAwait(false);
             try
             {
-                return await func(_value);
+                return await func(_value).ConfigureAwait(false);
             }
             finally
             {
