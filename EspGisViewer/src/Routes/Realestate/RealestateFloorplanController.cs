@@ -9,8 +9,9 @@ using System.Threading.Tasks;
 using System.Web;
 using EspGisViewer.Data;
 using EspGisViewer.Util;
+using Microsoft.Playwright;
 using Newtonsoft.Json.Linq;
-using PuppeteerSharp;
+using IBrowserContext = Microsoft.Playwright.IBrowserContext;
 
 namespace EspGisViewer.Routes.Realestate
 {
@@ -18,7 +19,6 @@ namespace EspGisViewer.Routes.Realestate
     {
         public const string RealestatePinsFeatureset = "realestate_pins";
 
-        private const int RequestTimeoutMs = 25000;
         private const int PageNavigationTimeoutMs = 30000;
         private const int NextDataTimeoutMs = 30000;
         private const int DomainRequestIntervalMs = 1000;
@@ -35,7 +35,7 @@ namespace EspGisViewer.Routes.Realestate
         private static readonly SemaphoreSlim DomainRequestLock = new SemaphoreSlim(1, 1);
         private static readonly SemaphoreSlim BrowserLaunchLock = new SemaphoreSlim(1, 1);
         private static DateTime _lastDomainRequestUtc = DateTime.MinValue;
-        private static IBrowser _browser;
+        private static IBrowserContext _browser;
 
         private static readonly Regex NextDataRegex = new Regex(
             @"<script id=""__NEXT_DATA__""[^>]*>([\s\S]*?)</script>",
@@ -253,33 +253,29 @@ namespace EspGisViewer.Routes.Realestate
 
         private static async Task<string> FetchDomainHtml(string domainUrl)
         {
-            var browser = await GetBrowser();
-            var browserContext = await browser.CreateBrowserContextAsync(new BrowserContextOptions());
+            var browserContext = await GetBrowser();
             try
             {
-                using (var page = await browserContext.NewPageAsync())
+                var page = await browserContext.NewPageAsync();
                 {
-                    await page.SetExtraHttpHeadersAsync(new Dictionary<string, string>
+                    await page.GotoAsync(domainUrl, new PageGotoOptions
                     {
-                        ["Accept-Language"] = "en-AU,en;q=0.9"
-                    });
-                    await page.GoToAsync(domainUrl, new NavigationOptions
-                    {
-                        WaitUntil = new[] { WaitUntilNavigation.DOMContentLoaded },
+                        WaitUntil = WaitUntilState.DOMContentLoaded,
                         Timeout = PageNavigationTimeoutMs
                     });
 
-                    if (string.Equals(await page.GetTitleAsync(), AccessDeniedPageTitle, StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(await page.TitleAsync(), AccessDeniedPageTitle, StringComparison.OrdinalIgnoreCase))
                     {
                         throw new InvalidOperationException("Domain denied the floorplan lookup request.");
                     }
 
-                    await page.WaitForSelectorAsync("#__NEXT_DATA__", new WaitForSelectorOptions
+                    await page.WaitForSelectorAsync("#__NEXT_DATA__", new PageWaitForSelectorOptions
                     {
-                        Timeout = NextDataTimeoutMs
+                        Timeout = NextDataTimeoutMs,
+                        State = WaitForSelectorState.Attached
                     });
 
-                    return await page.EvaluateExpressionAsync<string>("document.documentElement.outerHTML");
+                    return await page.EvaluateAsync<string>("document.documentElement.outerHTML");
                 }
             }
             finally
@@ -297,9 +293,9 @@ namespace EspGisViewer.Routes.Realestate
             };
         }
 
-        private static async Task<IBrowser> GetBrowser()
+        private static async Task<IBrowserContext> GetBrowser()
         {
-            if (_browser != null && _browser.IsConnected)
+            if (_browser != null && !_browser.IsClosed)
             {
                 return _browser;
             }
@@ -307,32 +303,26 @@ namespace EspGisViewer.Routes.Realestate
             await BrowserLaunchLock.WaitAsync();
             try
             {
-                if (_browser != null && _browser.IsConnected)
+                if (_browser != null && !_browser.IsClosed)
                 {
                     return _browser;
                 }
 
-                var executablePath = FindPackagedBrowserExecutable();
                 var userDataDirectory = Path.Combine(
                     Path.GetTempPath(),
                     "EspGisViewer",
                     "DomainBrowserProfiles",
                     Process.GetCurrentProcess().Id.ToString());
                 Directory.CreateDirectory(userDataDirectory);
-
-                _browser = await Puppeteer.LaunchAsync(new LaunchOptions
-                {
-                    ExecutablePath = executablePath,
-                    Headless = true,
-                    Timeout = RequestTimeoutMs,
-                    UserDataDir = userDataDirectory,
-                    Args = new[]
+                var playwright = await Playwright.CreateAsync();
+                _browser = await playwright.Chromium.LaunchPersistentContextAsync(
+                    userDataDirectory,
+                    new BrowserTypeLaunchPersistentContextOptions
                     {
-                        "--no-sandbox",
-                        "--disable-dev-shm-usage",
-                        "--window-size=1280,900"
-                    }
-                });
+                        Channel = "msedge",
+                        Headless = true, // under IIS this has to be true
+                        ViewportSize = ViewportSize.NoViewport,
+                    });
 
                 return _browser;
             }

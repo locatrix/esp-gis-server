@@ -129,6 +129,7 @@
     <!-- Microsoft.WebApplication.targets for builds outside Visual Studio (e.g. dotnet build / dotnet test), see VSToolsPath below -->
     <PackageReference Include="MSBuild.Microsoft.VisualStudio.Web.targets" Version="14.0.0.3" GeneratePathProperty="true" PrivateAssets="all" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="Patchright" Version="1.64.1" />
     <PackageReference Include="PuppeteerSharp" Version="20.2.4" />
     <PackageReference Include="sqlite-net-base" Version="1.9.172" />
     <PackageReference Include="SQLitePCLRaw.bundle_winsqlite3" Version="2.1.11" />
