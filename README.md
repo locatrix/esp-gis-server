@@ -10,6 +10,7 @@ This allows you to consume ESP GIS GeoPackages in a self-hosted way, without any
 *   .NET Framework 4.8
 *   Windows 10 or later
 *   IIS (for production hosting)
+*   An internet connection (for downloading chromium for realestate floorplan fetching)
 
 ## Getting Started
 
