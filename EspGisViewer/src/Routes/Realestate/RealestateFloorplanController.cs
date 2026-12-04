@@ -1,7 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
-using System.IO;
 using System.Runtime.Caching;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -11,7 +9,6 @@ using EspGisViewer.Data;
 using EspGisViewer.Util;
 using Microsoft.Playwright;
 using Newtonsoft.Json.Linq;
-using IBrowserContext = Microsoft.Playwright.IBrowserContext;
 
 namespace EspGisViewer.Routes.Realestate
 {
@@ -27,19 +24,13 @@ namespace EspGisViewer.Routes.Realestate
         private static readonly TimeSpan FloorplanMissCacheDuration = TimeSpan.FromMinutes(10);
         private const string FloorplanCacheKeyPrefix = "realestate-floorplan:";
         private const string DomainLinkColumnName = "domainLink";
-        private const string PackagedBrowserDirectoryName = "Browser";
-        private const string PackagedBrowserApplicationDirectoryName = "Application";
-        private const string ChromeExecutableName = "chrome.exe";
+        private const string FloorplanNotFoundMessage = "Floorplan not found";
         private const string AccessDeniedPageTitle = "Access Denied";
         private static readonly ObjectCache FloorplanCache = MemoryCache.Default;
         private static readonly SemaphoreSlim DomainRequestLock = new SemaphoreSlim(1, 1);
         private static readonly SemaphoreSlim BrowserLaunchLock = new SemaphoreSlim(1, 1);
         private static DateTime _lastDomainRequestUtc = DateTime.MinValue;
-        private static IBrowserContext _browser;
-
-        private static readonly Regex NextDataRegex = new Regex(
-            @"<script id=""__NEXT_DATA__""[^>]*>([\s\S]*?)</script>",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static IBrowserContext _browserContext;
 
         private static readonly Regex ResolutionRegex = new Regex(
             @"""resolution"":\{""height"":(\d+),""width"":(\d+)\}",
@@ -54,8 +45,6 @@ namespace EspGisViewer.Routes.Realestate
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         private readonly DataSource _dataSource;
-        private static readonly object AllFeaturesSchemaLock = new object();
-        private static bool? _hasDomainLinkColumn;
 
         public RealestateFloorplanController(DataSource dataSource)
         {
@@ -72,19 +61,15 @@ namespace EspGisViewer.Routes.Realestate
         {
             if (!int.TryParse(parameters.GetValue("featureId"), out var featureId))
             {
-                context.Response.StatusCode = 400;
-                context.Response.ContentType = "text/plain";
-                context.Response.Write("Invalid feature id");
+                WritePlainText(context, 400, "Invalid feature id");
                 return;
             }
 
             await _dataSource.Refresh(false);
 
-            if (!await HasAllFeaturesColumn(DomainLinkColumnName))
+            if (!await HasDomainLinkColumn())
             {
-                context.Response.StatusCode = 404;
-                context.Response.ContentType = "text/plain";
-                context.Response.Write("Floorplan not found");
+                WritePlainText(context, 404, FloorplanNotFoundMessage);
                 return;
             }
 
@@ -98,9 +83,7 @@ namespace EspGisViewer.Routes.Realestate
             var domainLink = records.Count > 0 ? records[0].DomainLink : null;
             if (string.IsNullOrWhiteSpace(domainLink))
             {
-                context.Response.StatusCode = 404;
-                context.Response.ContentType = "text/plain";
-                context.Response.Write("Floorplan not found");
+                WritePlainText(context, 404, FloorplanNotFoundMessage);
                 return;
             }
 
@@ -110,31 +93,30 @@ namespace EspGisViewer.Routes.Realestate
                 floorplanResult = await GetCachedFloorplanResult(domainLink);
                 if (!string.IsNullOrWhiteSpace(floorplanResult.Error))
                 {
-                    context.Response.StatusCode = floorplanResult.StatusCode == 404 ? 404 : 502;
-                    context.Response.ContentType = "text/plain";
-                    context.Response.Write(floorplanResult.Error);
+                    WritePlainText(context, 502, floorplanResult.Error);
                     return;
                 }
             }
             catch (Exception ex)
             {
-                context.Response.StatusCode = 500;
-                context.Response.ContentType = "text/plain";
-                context.Response.Write(ex.Message);
+                WritePlainText(context, 500, ex.Message);
                 return;
             }
 
             if (floorplanResult.Urls.Count == 0)
             {
-                context.Response.StatusCode = 404;
-                context.Response.ContentType = "text/plain";
-                context.Response.Write("Floorplan not found");
+                WritePlainText(context, 404, FloorplanNotFoundMessage);
                 return;
             }
 
-            context.Response.StatusCode = 200;
+            WritePlainText(context, 200, floorplanResult.Urls[0]);
+        }
+
+        private static void WritePlainText(HttpContext context, int statusCode, string body)
+        {
+            context.Response.StatusCode = statusCode;
             context.Response.ContentType = "text/plain";
-            context.Response.Write(floorplanResult.Urls[0]);
+            context.Response.Write(body);
         }
 
         private static async Task<FloorplanResult> GetCachedFloorplanResult(string domainUrl)
@@ -158,18 +140,20 @@ namespace EspGisViewer.Routes.Realestate
 
                 await WaitForDomainRequestSlot();
                 var floorplanResult = await FetchDomainFloorplans(domainUrl);
-                if (!string.IsNullOrWhiteSpace(floorplanResult.Error) && floorplanResult.StatusCode != 404)
-                {
-                    FloorplanCache.Set(cacheKey, floorplanResult, new CacheItemPolicy
-                    {
-                        AbsoluteExpiration = DateTimeOffset.UtcNow.Add(TransientErrorCacheDuration)
-                    });
-                    return floorplanResult;
-                }
 
-                var cacheDuration = floorplanResult.Urls.Count > 0
-                    ? FloorplanHitCacheDuration
-                    : FloorplanMissCacheDuration;
+                TimeSpan cacheDuration;
+                if (!string.IsNullOrWhiteSpace(floorplanResult.Error))
+                {
+                    cacheDuration = TransientErrorCacheDuration;
+                }
+                else if (floorplanResult.Urls.Count > 0)
+                {
+                    cacheDuration = FloorplanHitCacheDuration;
+                }
+                else
+                {
+                    cacheDuration = FloorplanMissCacheDuration;
+                }
 
                 FloorplanCache.Set(cacheKey, floorplanResult, new CacheItemPolicy
                 {
@@ -201,33 +185,19 @@ namespace EspGisViewer.Routes.Realestate
             return FloorplanCacheKeyPrefix + domainUrl.Trim();
         }
 
-        private async Task<bool> HasAllFeaturesColumn(string columnName)
+        // Checked per request rather than cached: the GeoPackage can be replaced while the server is running.
+        private async Task<bool> HasDomainLinkColumn()
         {
-            lock (AllFeaturesSchemaLock)
-            {
-                if (_hasDomainLinkColumn.HasValue)
-                {
-                    return _hasDomainLinkColumn.Value;
-                }
-            }
-
-            var columns = await _dataSource.TilesAndFeatures.QueryAsync<AllFeaturesColumn>($"PRAGMA table_info({GeoPackageCatalog.QuoteIdentifier(RealestatePinsFeatureset)});");
-            var hasColumn = false;
+            var columns = await _dataSource.TilesAndFeatures.QueryAsync<TableColumn>($"PRAGMA table_info({GeoPackageCatalog.QuoteIdentifier(RealestatePinsFeatureset)});");
             foreach (var column in columns)
             {
-                if (string.Equals(column.Name, columnName, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(column.Name, DomainLinkColumnName, StringComparison.OrdinalIgnoreCase))
                 {
-                    hasColumn = true;
-                    break;
+                    return true;
                 }
             }
 
-            lock (AllFeaturesSchemaLock)
-            {
-                _hasDomainLinkColumn = hasColumn;
-            }
-
-            return hasColumn;
+            return false;
         }
 
         private static async Task<FloorplanResult> FetchDomainFloorplans(string domainUrl)
@@ -236,95 +206,95 @@ namespace EspGisViewer.Routes.Realestate
 
             try
             {
-                var html = await FetchDomainHtml(domainUrl);
-                var nextData = ParseNextDataPayload(html);
+                var nextDataJson = await FetchDomainNextDataJson(domainUrl);
+                var nextData = ParseNextDataPayload(nextDataJson);
                 return new FloorplanResult
                 {
-                    StatusCode = 200,
                     Urls = ExtractFloorplanUrls(nextData)
                 };
             }
             catch (Exception ex)
             {
                 Console.WriteLine($"[floorplan] failed: {ex.Message}");
-                return UpstreamFailure("Domain did not return floorplan data.");
+                return new FloorplanResult
+                {
+                    Error = "Domain did not return floorplan data."
+                };
             }
         }
 
-        private static async Task<string> FetchDomainHtml(string domainUrl)
+        private static async Task<string> FetchDomainNextDataJson(string domainUrl)
         {
-            var browserContext = await GetBrowser();
+            var browserContext = await GetBrowserContext();
+            var page = await browserContext.NewPageAsync();
             try
             {
-                var page = await browserContext.NewPageAsync();
+                await page.GotoAsync(domainUrl, new PageGotoOptions
                 {
-                    await page.GotoAsync(domainUrl, new PageGotoOptions
-                    {
-                        WaitUntil = WaitUntilState.DOMContentLoaded,
-                        Timeout = PageNavigationTimeoutMs
-                    });
+                    WaitUntil = WaitUntilState.DOMContentLoaded,
+                    Timeout = PageNavigationTimeoutMs
+                });
 
-                    if (string.Equals(await page.TitleAsync(), AccessDeniedPageTitle, StringComparison.OrdinalIgnoreCase))
-                    {
-                        throw new InvalidOperationException("Domain denied the floorplan lookup request.");
-                    }
-
-                    await page.WaitForSelectorAsync("#__NEXT_DATA__", new PageWaitForSelectorOptions
-                    {
-                        Timeout = NextDataTimeoutMs,
-                        State = WaitForSelectorState.Attached
-                    });
-
-                    return await page.EvaluateAsync<string>("document.documentElement.outerHTML");
+                if (string.Equals(await page.TitleAsync(), AccessDeniedPageTitle, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException("Domain denied the floorplan lookup request.");
                 }
+
+                await page.WaitForSelectorAsync("#__NEXT_DATA__", new PageWaitForSelectorOptions
+                {
+                    Timeout = NextDataTimeoutMs,
+                    State = WaitForSelectorState.Attached
+                });
+
+                return await page.EvaluateAsync<string>("document.getElementById('__NEXT_DATA__')?.textContent ?? ''");
             }
             finally
             {
-                await browserContext.CloseAsync();
+                await page.CloseAsync();
             }
         }
 
-        private static FloorplanResult UpstreamFailure(string error)
+        private static async Task<IBrowserContext> GetBrowserContext()
         {
-            return new FloorplanResult
+            if (_browserContext != null && !_browserContext.IsClosed)
             {
-                Error = error,
-                StatusCode = 502
-            };
-        }
-
-        private static async Task<IBrowserContext> GetBrowser()
-        {
-            if (_browser != null && !_browser.IsClosed)
-            {
-                return _browser;
+                return _browserContext;
             }
 
             await BrowserLaunchLock.WaitAsync();
             try
             {
-                if (_browser != null && !_browser.IsClosed)
+                if (_browserContext != null && !_browserContext.IsClosed)
                 {
-                    return _browser;
+                    return _browserContext;
                 }
 
-                var userDataDirectory = Path.Combine(
-                    Path.GetTempPath(),
-                    "EspGisViewer",
-                    "DomainBrowserProfiles",
-                    Process.GetCurrentProcess().Id.ToString());
-                Directory.CreateDirectory(userDataDirectory);
+                // we're going to install chromium which isn't as reliable at passing a normal person
+                // as chrome or edge but it's easier to install.
+                // ReSharper disable once RedundantNameQualifier - This is ambiguous to a human.
+                var pwExit = Microsoft.Playwright.Program.Main(new[] { "install", "chromium" });
+                if (pwExit != 0)
+                {
+                    throw new Exception($"Browser install failed with exit code {pwExit}");
+                }
+
                 var playwright = await Playwright.CreateAsync();
-                _browser = await playwright.Chromium.LaunchPersistentContextAsync(
-                    userDataDirectory,
+                _browserContext = await playwright.Chromium.LaunchPersistentContextAsync(
+                    "",  // a temp directory works fine, however it might not in the future.
                     new BrowserTypeLaunchPersistentContextOptions
                     {
-                        Channel = "msedge",
-                        Headless = true, // under IIS this has to be true
+                        Channel = "chromium",
+                        Headless = true,
                         ViewportSize = ViewportSize.NoViewport,
+                        Args = new[]
+                        {
+                            "--window-size=1920,1080",
+                            "--screen-info={1920x1080}"
+                        },
+                        UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
                     });
 
-                return _browser;
+                return _browserContext;
             }
             finally
             {
@@ -332,30 +302,14 @@ namespace EspGisViewer.Routes.Realestate
             }
         }
 
-        private static string FindPackagedBrowserExecutable()
+        private static JObject ParseNextDataPayload(string nextDataJson)
         {
-            var executablePath = Path.Combine(
-                AppDomain.CurrentDomain.BaseDirectory,
-                PackagedBrowserDirectoryName,
-                PackagedBrowserApplicationDirectoryName,
-                ChromeExecutableName);
-            if (!File.Exists(executablePath))
-            {
-                throw new FileNotFoundException($"Packaged Chrome executable was not found: {executablePath}");
-            }
-
-            return executablePath;
-        }
-
-        private static JObject ParseNextDataPayload(string html)
-        {
-            var match = NextDataRegex.Match(html);
-            if (!match.Success)
+            if (string.IsNullOrWhiteSpace(nextDataJson))
             {
                 throw new InvalidOperationException("Could not find __NEXT_DATA__ in the Domain property page.");
             }
 
-            return JObject.Parse(match.Groups[1].Value);
+            return JObject.Parse(nextDataJson);
         }
 
         private static List<string> ExtractFloorplanUrls(JObject nextData)
@@ -493,10 +447,9 @@ namespace EspGisViewer.Routes.Realestate
         {
             public List<string> Urls { get; set; } = new List<string>();
             public string Error { get; set; }
-            public int? StatusCode { get; set; }
         }
 
-        private class AllFeaturesColumn
+        private class TableColumn
         {
             [SQLite.Column("name")]
             public string Name { get; set; }
