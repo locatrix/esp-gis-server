@@ -202,12 +202,8 @@ export default function MapView(props: {
           properties: {
             ...(feature.properties ?? {}),
             realestatePinKey: String(feature.properties?.id ?? index),
-            pinState: typeof feature.properties?.floorplanUrl === 'string' && feature.properties.floorplanUrl.trim() !== ''
-              ? REAL_ESTATE_PIN_STATE_READY
-              : REAL_ESTATE_PIN_STATE_LOADING,
-            floorplanUrl: typeof feature.properties?.floorplanUrl === 'string'
-              ? feature.properties.floorplanUrl.trim()
-              : ''
+            pinState: REAL_ESTATE_PIN_STATE_LOADING,
+            floorplanUrl: ''
           }
         }))
       }
@@ -289,13 +285,6 @@ export default function MapView(props: {
         }
 
         const pinKey = String(feature.properties.realestatePinKey ?? '')
-        const existingFloorplanUrl = typeof feature.properties.floorplanUrl === 'string'
-          ? feature.properties.floorplanUrl.trim()
-          : ''
-        if (existingFloorplanUrl !== '') {
-          continue
-        }
-
         const endpoint = typeof feature.properties.floorplanUrlEndpoint === 'string'
           ? feature.properties.floorplanUrlEndpoint
           : ''
@@ -341,13 +330,8 @@ export default function MapView(props: {
             return
           }
 
-          console.error('Failed to resolve floorplan URL', error)
-          const failedIndex = activeFeatures.findIndex(candidate => String(candidate.properties.realestatePinKey ?? '') === pinKey)
-          if (failedIndex === -1) {
-            continue
-          }
-
-          activeFeatures.splice(failedIndex, 1)
+          console.error('Failed to preload floorplan URL', error)
+          activeFeatures.splice(activeIndex, 1)
           setRealestatePinsData(cloneFeatureCollection(activeFeatures))
         }
       }
@@ -505,7 +489,7 @@ export default function MapView(props: {
           return
         }
 
-        setRealestatePinsData(featureCollection)
+        setRealestatePinsData(cloneFeatureCollection(featureCollection.features))
         void resolveRealestateFloorplans(featureCollection, requestGeneration)
       } catch (error) {
         if (requestAbortController.signal.aborted) {

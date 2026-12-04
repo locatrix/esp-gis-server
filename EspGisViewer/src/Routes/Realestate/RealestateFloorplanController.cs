@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web;
+using System.Web.Hosting;
 using EspGisViewer.Data;
 using EspGisViewer.Util;
 using Microsoft.Playwright;
@@ -19,6 +20,8 @@ namespace EspGisViewer.Routes.Realestate
         private const int PageNavigationTimeoutMs = 30000;
         private const int NextDataTimeoutMs = 30000;
         private const int DomainRequestIntervalMs = 1000;
+        private const int BrowserInstallTimeoutMs = 60000;
+        private const int DomainRequestQueueTimeoutMs = 60000;
         private static readonly TimeSpan TransientErrorCacheDuration = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan FloorplanHitCacheDuration = TimeSpan.FromMinutes(30);
         private static readonly TimeSpan FloorplanMissCacheDuration = TimeSpan.FromMinutes(10);
@@ -26,11 +29,15 @@ namespace EspGisViewer.Routes.Realestate
         private const string DomainLinkColumnName = "domainLink";
         private const string FloorplanNotFoundMessage = "Floorplan not found";
         private const string AccessDeniedPageTitle = "Access Denied";
+        private const string FloorplanTimeoutMessage = "Timed out while waiting to fetch floorplan, please try again later.";
         private static readonly ObjectCache FloorplanCache = MemoryCache.Default;
         private static readonly SemaphoreSlim DomainRequestLock = new SemaphoreSlim(1, 1);
         private static readonly SemaphoreSlim BrowserLaunchLock = new SemaphoreSlim(1, 1);
         private static DateTime _lastDomainRequestUtc = DateTime.MinValue;
         private static IBrowserContext _browserContext;
+        private static IPlaywright _playwright;
+
+        private static readonly Lazy<Task> Setup = new Lazy<Task>(() => Task.Run(InstallBrowser));
 
         private static readonly Regex ResolutionRegex = new Regex(
             @"""resolution"":\{""height"":(\d+),""width"":(\d+)\}",
@@ -48,6 +55,7 @@ namespace EspGisViewer.Routes.Realestate
 
         public RealestateFloorplanController(DataSource dataSource)
         {
+            HostingEnvironment.RegisterObject(new BrowserShutdown());
             _dataSource = dataSource;
         }
 
@@ -90,12 +98,26 @@ namespace EspGisViewer.Routes.Realestate
             FloorplanResult floorplanResult;
             try
             {
-                floorplanResult = await GetCachedFloorplanResult(domainLink);
+                try
+                {
+                    floorplanResult =
+                        await GetCachedFloorplanResult(domainLink, context.Response.ClientDisconnectedToken);
+                }
+                catch (TimeoutException)
+                {
+                    WritePlainText(context, 503, FloorplanTimeoutMessage);
+                    return;
+                }
+
                 if (!string.IsNullOrWhiteSpace(floorplanResult.Error))
                 {
                     WritePlainText(context, 502, floorplanResult.Error);
                     return;
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                return;
             }
             catch (Exception ex)
             {
@@ -119,16 +141,20 @@ namespace EspGisViewer.Routes.Realestate
             context.Response.Write(body);
         }
 
-        private static async Task<FloorplanResult> GetCachedFloorplanResult(string domainUrl)
+        private static async Task<FloorplanResult> GetCachedFloorplanResult(string domainUrl, CancellationToken cancelToken = default)
         {
             var cacheKey = BuildFloorplanCacheKey(domainUrl);
-            var cachedValue = FloorplanCache.Get(cacheKey) as FloorplanResult;
-            if (cachedValue != null)
+            if (FloorplanCache.Get(cacheKey) is FloorplanResult cachedValue)
             {
                 return cachedValue;
             }
 
-            await DomainRequestLock.WaitAsync();
+            bool gotLock = await DomainRequestLock.WaitAsync(DomainRequestQueueTimeoutMs, cancelToken);
+            if (!gotLock)
+            {
+                throw new TimeoutException();
+            }
+
             try
             {
                 // Another request may have populated this URL while we waited.
@@ -254,6 +280,18 @@ namespace EspGisViewer.Routes.Realestate
             }
         }
 
+        private static void InstallBrowser()
+        {
+            // we're going to install chromium which isn't as reliable at passing a normal person
+            // as chrome or edge but it's easier to install.
+            // ReSharper disable once RedundantNameQualifier - This is ambiguous to a human.
+            var pwExit = Microsoft.Playwright.Program.Main(new[] { "install", "chromium" });
+            if (pwExit != 0)
+            {
+                throw new Exception($"Browser install failed with exit code {pwExit}");
+            }
+        }
+
         private static async Task<IBrowserContext> GetBrowserContext()
         {
             if (_browserContext != null && !_browserContext.IsClosed)
@@ -269,17 +307,20 @@ namespace EspGisViewer.Routes.Realestate
                     return _browserContext;
                 }
 
-                // we're going to install chromium which isn't as reliable at passing a normal person
-                // as chrome or edge but it's easier to install.
-                // ReSharper disable once RedundantNameQualifier - This is ambiguous to a human.
-                var pwExit = Microsoft.Playwright.Program.Main(new[] { "install", "chromium" });
-                if (pwExit != 0)
+                // install browser
+                var installed = await Task.WhenAny(Setup.Value, Task.Delay(BrowserInstallTimeoutMs));
+                if (installed != Setup.Value)
                 {
-                    throw new Exception($"Browser install failed with exit code {pwExit}");
+                    throw new TimeoutException("Browser install did not finish in time.");
+                }
+                await Setup.Value; // rethrows if it failed
+
+                if (_playwright == null)
+                {
+                    _playwright = await Playwright.CreateAsync();
                 }
 
-                var playwright = await Playwright.CreateAsync();
-                _browserContext = await playwright.Chromium.LaunchPersistentContextAsync(
+                _browserContext = await _playwright.Chromium.LaunchPersistentContextAsync(
                     "",  // a temp directory works fine, however it might not in the future.
                     new BrowserTypeLaunchPersistentContextOptions
                     {
@@ -453,6 +494,41 @@ namespace EspGisViewer.Routes.Realestate
         {
             [SQLite.Column("name")]
             public string Name { get; set; }
+        }
+
+        private sealed class BrowserShutdown : IRegisteredObject
+        {
+            public void Stop(bool immediate)
+            {
+                try
+                {
+                    // Stop is synchronous, so block on the async close from a pool thread.
+                    Task.Run(async () =>
+                    {
+                        if (_browserContext != null)
+                        {
+                            try
+                            {
+                                await _browserContext.CloseAsync();
+                            }
+                            catch (Exception)
+                            {
+                                // ignored, we just don't want to stop playwright being disposed.
+                            }
+                        }
+
+                        _playwright?.Dispose();
+                    }).Wait(TimeSpan.FromSeconds(10));
+                }
+                catch (Exception)
+                {
+                    // ignored
+                }
+                finally
+                {
+                    HostingEnvironment.UnregisterObject(this);
+                }
+            }
         }
     }
 }
