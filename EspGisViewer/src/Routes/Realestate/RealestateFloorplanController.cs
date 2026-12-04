@@ -266,12 +266,6 @@ namespace EspGisViewer.Routes.Realestate
                     throw new InvalidOperationException("Domain denied the floorplan lookup request.");
                 }
 
-                await page.WaitForSelectorAsync("#__NEXT_DATA__", new PageWaitForSelectorOptions
-                {
-                    Timeout = NextDataTimeoutMs,
-                    State = WaitForSelectorState.Attached
-                });
-
                 return await page.EvaluateAsync<string>("document.getElementById('__NEXT_DATA__')?.textContent ?? ''");
             }
             finally
