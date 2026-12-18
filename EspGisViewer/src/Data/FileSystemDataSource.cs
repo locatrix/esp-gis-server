@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -89,9 +90,118 @@ namespace EspGisViewer.Data
 
             var tilesAndFeaturesPath = Path.Combine(_packagePath, tilesAndFeaturesFile);
 
-            Console.WriteLine($"reading tiles and features from {tilesAndFeaturesPath}");
+            var openPath = UseLocalCopy(tilesAndFeaturesPath);
 
-            _tilesAndFeatures = await _tilesAndFeatures.Replace(tilesAndFeaturesPath);
+            Console.WriteLine($"reading tiles and features from {openPath}");
+
+            _tilesAndFeatures = await _tilesAndFeatures.Replace(openPath);
+        }
+
+        // On network-backed storage (an Azure Files mount, or App Service's D:\home) every SQLite page
+        // read that misses the cache is a network round trip, so a map viewer's burst of tiles can take
+        // seconds. When EspLocalCachePath is set (e.g. D:\local\Temp\esp-gpkg on App Service), the newest
+        // package is copied there once - a sequential copy is fast - and opened from local disk instead.
+        private static readonly string LocalCachePath = ResolveLocalCachePath();
+
+        private static string ResolveLocalCachePath()
+        {
+            var setting = WebConfigurationManager.AppSettings.Get("EspLocalCachePath");
+            if (string.IsNullOrWhiteSpace(setting))
+            {
+                return null;
+            }
+            try
+            {
+                return Path.GetFullPath(Environment.ExpandEnvironmentVariables(setting.Trim().Trim('"')));
+            }
+            catch (Exception e)
+            {
+                // a bad value must not take the server down: read the package in place instead
+                Console.WriteLine($"ignoring EspLocalCachePath '{setting}': {e.Message}");
+                return null;
+            }
+        }
+
+        private static string UseLocalCopy(string sourcePath)
+        {
+            if (LocalCachePath == null)
+            {
+                return sourcePath;
+            }
+
+            try
+            {
+                Directory.CreateDirectory(LocalCachePath);
+                var source = new FileInfo(sourcePath);
+                var target = Path.Combine(LocalCachePath, source.Name);
+
+                if (!IsCurrentCopy(source, target))
+                {
+                    // copy under a unique name and rename, so a second worker process (IIS overlapped
+                    // recycle) copying the same package can't leave a half-written file behind
+                    var partial = target + "." + Guid.NewGuid().ToString("N") + ".partial";
+                    var timer = Stopwatch.StartNew();
+                    File.Copy(sourcePath, partial, true);
+                    File.SetLastWriteTimeUtc(partial, source.LastWriteTimeUtc);
+                    try
+                    {
+                        if (File.Exists(target))
+                        {
+                            File.Delete(target);
+                        }
+                        File.Move(partial, target);
+                    }
+                    catch (IOException)
+                    {
+                        TryDelete(partial);
+                        if (!IsCurrentCopy(source, target))
+                        {
+                            Console.WriteLine($"could not place local copy at {target}, reading from {sourcePath}");
+                            return sourcePath;
+                        }
+                    }
+                    Console.WriteLine($"copied {source.Name} to {LocalCachePath} in {timer.Elapsed.TotalSeconds:F1}s");
+                }
+
+                // drop older cached packages; one still open in another worker process fails to delete
+                // and is retried on a later refresh
+                foreach (var cached in Directory.GetFiles(LocalCachePath))
+                {
+                    var name = Path.GetFileName(cached);
+                    var ours = FileConfig.TilesAndFeaturesFileRegex.IsMatch(name) || name.EndsWith(".partial", StringComparison.OrdinalIgnoreCase);
+                    if (ours && !string.Equals(cached, target, StringComparison.OrdinalIgnoreCase))
+                    {
+                        TryDelete(cached);
+                    }
+                }
+
+                return target;
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine($"local copy to {LocalCachePath} failed, reading from {sourcePath}: {e.Message}");
+                return sourcePath;
+            }
+        }
+
+        private static bool IsCurrentCopy(FileInfo source, string target)
+        {
+            var copy = new FileInfo(target);
+            return copy.Exists && copy.Length == source.Length && copy.LastWriteTimeUtc == source.LastWriteTimeUtc;
+        }
+
+        private static void TryDelete(string path)
+        {
+            try
+            {
+                File.Delete(path);
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
         }
     }
 
