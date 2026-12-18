@@ -167,7 +167,7 @@ namespace EspGisViewer.DiffTests.Tests
                 release.TrySetResult(true);
                 if (active != null) await active;
                 if (refresh != null) await refresh;
-                if (source != null) await source.TilesAndFeatures.Use(database => database.CloseAsync());
+                if (source != null) await source.CloseAsync();
                 Directory.Delete(directory, true);
             }
         }

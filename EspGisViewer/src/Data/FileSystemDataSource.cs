@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Configuration;
 using EspGisViewer.Util;
@@ -52,6 +54,11 @@ namespace EspGisViewer.Data
             
         }
 
+        /// <summary>
+        /// Closes every pooled connection to the current GeoPackage.
+        /// </summary>
+        public Task CloseAsync() => _tilesAndFeatures.CloseAsync();
+
         protected override async Task CheckForNewData()
         {
             var contents = Directory.GetFiles(_packagePath);
@@ -90,52 +97,107 @@ namespace EspGisViewer.Data
 
     class FileSystemDataConnection : DataConnection
     {
-        private sealed class ConnectionState
+        // Shared by every FileSystemDataConnection handed out by a data source, so connections that
+        // callers retain keep working (against the current file) after a replacement.
+        private sealed class ConnectionPool
         {
-            public string Path { get; set; }
-            public SQLiteAsyncConnection Database { get; set; }
-        }
-
-        private readonly TaskQueue<ConnectionState> _connectionQueue;
-        
-        public FileSystemDataConnection() : this(new TaskQueue<ConnectionState>(new ConnectionState()))
-        {
-        }
-
-        private FileSystemDataConnection(TaskQueue<ConnectionState> connectionQueue)
-        {
-            _connectionQueue = connectionQueue ?? throw new ArgumentNullException(nameof(connectionQueue), "Connection queue cannot be null.");
-        }
-
-        public Task<FileSystemDataConnection> Replace(string path)
-        {
-            return _connectionQueue.Request(async state =>
+            public ConnectionPool(int size)
             {
-                if (string.Equals(state.Path, path, StringComparison.OrdinalIgnoreCase))
+                Size = size;
+                Permits = new SemaphoreSlim(size, size);
+            }
+
+            public int Size { get; }
+
+            // one permit per connection; Replace takes them all to get exclusive access
+            public SemaphoreSlim Permits { get; }
+
+            // serializes replacements so two refreshes can't each hold part of the permits
+            public SemaphoreSlim ReplaceLock { get; } = new SemaphoreSlim(1, 1);
+
+            public ConcurrentBag<SQLiteAsyncConnection> Idle { get; } = new ConcurrentBag<SQLiteAsyncConnection>();
+
+            public string Path { get; set; }
+        }
+
+        private readonly ConnectionPool _pool;
+
+        public FileSystemDataConnection() : this(new ConnectionPool(ConfiguredPoolSize()))
+        {
+        }
+
+        private FileSystemDataConnection(ConnectionPool pool)
+        {
+            _pool = pool ?? throw new ArgumentNullException(nameof(pool));
+        }
+
+        // The GeoPackage is read-only and immutable, so independent connections can read it in
+        // parallel. Default to one per core (capped), overridable with the EspSqliteConnections setting.
+        private static int ConfiguredPoolSize()
+        {
+            var setting = WebConfigurationManager.AppSettings.Get("EspSqliteConnections");
+            if (int.TryParse(setting, out var configured) && configured > 0)
+            {
+                return configured;
+            }
+            return Math.Max(1, Math.Min(Environment.ProcessorCount, 16));
+        }
+
+        // The GeoPackage is generated with 64 KiB pages, so SQLite's default ~2 MB page cache holds
+        // only ~31 pages of a multi-GB file and B-tree interior pages are re-read on nearly every query.
+        // The total page cache budget (EspSqliteCacheMB, default 512) is split across the pool.
+        // Memory-mapped I/O (mmap_size) is deliberately left off: under sustained tile load it caused
+        // a throughput cliff once Windows began trimming the mapped working set, with every access to
+        // a mapped page soft-faulting in the kernel.
+        private static long CacheSizeKiBPerConnection(int poolSize)
+        {
+            var setting = WebConfigurationManager.AppSettings.Get("EspSqliteCacheMB");
+            var totalMiB = long.TryParse(setting, out var configured) && configured > 0 ? configured : 512;
+            return Math.Max(32 * 1024, totalMiB * 1024 / poolSize);
+        }
+
+        public async Task<FileSystemDataConnection> Replace(string path)
+        {
+            await _pool.ReplaceLock.WaitAsync().ConfigureAwait(false);
+            var held = 0;
+            try
+            {
+                if (string.Equals(_pool.Path, path, StringComparison.OrdinalIgnoreCase))
                 {
                     return this;
                 }
 
-                if (state.Database != null)
+                // taking every permit waits for in-flight queries and holds off new ones until the swap is done
+                for (; held < _pool.Size; held++)
                 {
-                    await state.Database.CloseAsync().ConfigureAwait(false);
+                    await _pool.Permits.WaitAsync().ConfigureAwait(false);
                 }
 
-                state.Database = await OpenReadOnly(path).ConfigureAwait(false);
-                state.Path = path;
-                return new FileSystemDataConnection(_connectionQueue);
-            });
-        }
-        
-        // The GeoPackage is generated with 64 KiB pages, so SQLite's default ~2 MB page cache
-        // holds only ~31 pages of a multi-GB file and B-tree interior pages are re-read from
-        // disk on nearly every query. A larger cache keeps hot index pages resident.
-        // Memory-mapped I/O (mmap_size) is deliberately left off: under sustained tile load it
-        // caused a throughput cliff once Windows began trimming the mapped working set, with
-        // every access to a mapped page soft-faulting in the kernel.
-        private const long CacheSizeKiB = 256 * 1024;
+                while (_pool.Idle.TryTake(out var old))
+                {
+                    await old.CloseAsync().ConfigureAwait(false);
+                }
 
-        private static async Task<SQLiteAsyncConnection> OpenReadOnly(string path)
+                var cacheKiB = CacheSizeKiBPerConnection(_pool.Size);
+                for (var index = 0; index < _pool.Size; index++)
+                {
+                    _pool.Idle.Add(await OpenReadOnly(path, index, cacheKiB).ConfigureAwait(false));
+                }
+
+                _pool.Path = path;
+                return new FileSystemDataConnection(_pool);
+            }
+            finally
+            {
+                if (held > 0)
+                {
+                    _pool.Permits.Release(held);
+                }
+                _pool.ReplaceLock.Release();
+            }
+        }
+
+        private static async Task<SQLiteAsyncConnection> OpenReadOnly(string path, int index, long cacheKiB)
         {
             // The server never writes to the GeoPackage, and new data arrives as a new dated file
             // rather than an in-place edit, so the file can be opened as immutable. Without that,
@@ -147,19 +209,65 @@ namespace EspGisViewer.Data
             var uri = new Uri(Path.GetFullPath(path));
             if (uri.IsFile && !uri.IsUnc)
             {
-                target = uri.AbsoluteUri + "?mode=ro&immutable=1";
+                // sqlite-net shares one underlying connection per connection string, so each pooled
+                // connection gets a distinct (and otherwise ignored) URI parameter
+                target = uri.AbsoluteUri + "?mode=ro&immutable=1&connection=" + index;
                 flags |= SQLiteOpenFlags.Uri;
             }
 
             var database = new SQLiteAsyncConnection(target, flags);
-            await database.ExecuteScalarAsync<long>($"PRAGMA cache_size = -{CacheSizeKiB}").ConfigureAwait(false);
+            await database.ExecuteScalarAsync<long>($"PRAGMA cache_size = -{cacheKiB}").ConfigureAwait(false);
             await database.ExecuteScalarAsync<int>("PRAGMA temp_store = MEMORY").ConfigureAwait(false);
             return database;
         }
 
-        public override Task<T> Use<T>(Util.Action<ISQLiteAsyncConnection, Task<T>> action)
+        public async Task CloseAsync()
         {
-            return _connectionQueue.Request(state => action(state.Database));
+            await _pool.ReplaceLock.WaitAsync().ConfigureAwait(false);
+            var held = 0;
+            try
+            {
+                for (; held < _pool.Size; held++)
+                {
+                    await _pool.Permits.WaitAsync().ConfigureAwait(false);
+                }
+
+                while (_pool.Idle.TryTake(out var database))
+                {
+                    await database.CloseAsync().ConfigureAwait(false);
+                }
+                _pool.Path = null;
+            }
+            finally
+            {
+                if (held > 0)
+                {
+                    _pool.Permits.Release(held);
+                }
+                _pool.ReplaceLock.Release();
+            }
+        }
+
+        public override async Task<T> Use<T>(Util.Action<ISQLiteAsyncConnection, Task<T>> action)
+        {
+            await _pool.Permits.WaitAsync().ConfigureAwait(false);
+            SQLiteAsyncConnection database = null;
+            try
+            {
+                if (!_pool.Idle.TryTake(out database))
+                {
+                    throw new InvalidOperationException("No open GeoPackage connection is available.");
+                }
+                return await action(database).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (database != null)
+                {
+                    _pool.Idle.Add(database);
+                }
+                _pool.Permits.Release();
+            }
         }
     }
 }
