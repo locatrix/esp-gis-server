@@ -53,6 +53,7 @@
         <Compile Include="src\Tests\CoverageTests.cs" />
         <Compile Include="src\Tests\DiffTests.cs" />
         <Compile Include="src\Tests\GeoPackageIngestionTests.cs" />
+        <Compile Include="src\Tests\ServerHostTests.cs" />
         <Compile Include="src\Tests\TaskQueueTests.cs" />
         <Compile Include="src\Tests\StabilityTests.cs" />
         <Compile Include="src\Tests\WfsTests.cs" />
